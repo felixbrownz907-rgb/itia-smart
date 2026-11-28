@@ -8,9 +8,10 @@ import {
   readFile,
   rm,
   stat,
+  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, basename } from "node:path";
+import { join, basename } from "node:path";
 import { spawn } from "node:child_process";
 
 const BUCKET = "itia-media";
@@ -30,6 +31,8 @@ type MediaAsset = {
   storage_path: string;
   duration_seconds: number;
   title: string;
+  rights_status: string;
+  verified_at: string | null;
 };
 
 type ProcessingProfile = {
@@ -183,9 +186,6 @@ async function processProfile(
 
   await uploadDirectory(profileDirectory, storagePrefix);
 
-  const outputPath = storagePrefix;
-  const manifestPath = `${storagePrefix}/index.m3u8`;
-
   const fileSize = await directorySize(profileDirectory);
 
   const { error } = await supabase.rpc(
@@ -193,8 +193,8 @@ async function processProfile(
     {
       p_media_asset_id: media.id,
       p_profile_name: profile.profile_name,
-      p_output_storage_path: outputPath,
-      p_manifest_path: manifestPath,
+      p_output_storage_path: storagePrefix,
+      p_manifest_path: `${storagePrefix}/index.m3u8`,
       p_width: profile.width,
       p_height: profile.height,
       p_bitrate_kbps: profile.video_bitrate_kbps,
@@ -231,7 +231,9 @@ async function processJob(job: ProcessingJob) {
 
     const { data: media, error: mediaError } = await supabase
       .from("media_assets")
-      .select("id, storage_path, duration_seconds, title")
+      .select(
+        "id, storage_path, duration_seconds, title, rights_status, verified_at"
+      )
       .eq("id", job.media_asset_id)
       .single();
 
@@ -241,7 +243,10 @@ async function processJob(job: ProcessingJob) {
       );
     }
 
-    if (media.rights_status !== "approved" || !media.verified_at) {
+    if (
+      media.rights_status !== "approved" ||
+      !media.verified_at
+    ) {
       throw new Error(
         "Media has not been approved and verified for processing"
       );
@@ -257,7 +262,8 @@ async function processJob(job: ProcessingJob) {
 
     if (downloadError || !inputFile) {
       throw new Error(
-        downloadError?.message || "Could not download source video"
+        downloadError?.message ||
+          "Could not download source video"
       );
     }
 
@@ -270,7 +276,6 @@ async function processJob(job: ProcessingJob) {
       await inputFile.arrayBuffer()
     );
 
-    const { writeFile } = await import("node:fs/promises");
     await writeFile(localInput, inputBuffer);
 
     const { data: profiles, error: profileError } =
@@ -282,9 +287,14 @@ async function processJob(job: ProcessingJob) {
         .eq("is_active", true)
         .order("height", { ascending: true });
 
-    if (profileError || !profiles || profiles.length === 0) {
+    if (
+      profileError ||
+      !profiles ||
+      profiles.length === 0
+    ) {
       throw new Error(
-        profileError?.message || "No active processing profiles found"
+        profileError?.message ||
+          "No active processing profiles found"
       );
     }
 
@@ -325,7 +335,9 @@ async function processJob(job: ProcessingJob) {
     console.log(`Job completed: ${job.id}`);
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : String(error);
+      error instanceof Error
+        ? error.message
+        : String(error);
 
     console.error(`Job failed: ${job.id}`, message);
 
