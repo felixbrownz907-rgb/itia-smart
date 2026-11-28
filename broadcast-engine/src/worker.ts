@@ -18,6 +18,13 @@ const BUCKET = "itia-media";
 const WORKER_ID = "itia-media-worker-01";
 const POLL_INTERVAL = 10000;
 
+// First ITIA One test video supplied by the user.
+const TEST_VIDEO_URL =
+  "https://pub-b3e2d39712e84119875e84c5ec5f5c09.r2.dev/gemini_generated_video_0083308d.mp4";
+
+const ALLOWED_VIDEO_HOST =
+  "pub-b3e2d39712e84119875e84c5ec5f5c09.r2.dev";
+
 type ProcessingJob = {
   id: string;
   media_asset_id: string;
@@ -69,6 +76,77 @@ function runFFmpeg(args: string[]): Promise<void> {
       }
     });
   });
+}
+
+async function downloadSourceVideo(
+  source: string,
+  destination: string
+): Promise<void> {
+  if (source.startsWith("https://")) {
+    const url = new URL(source);
+
+    if (url.hostname !== ALLOWED_VIDEO_HOST) {
+      throw new Error(
+        "External video host is not on the approved download list."
+      );
+    }
+
+    console.log("Downloading source video directly from Cloudflare R2...");
+
+    const response = await fetch(source);
+
+    if (!response.ok) {
+      throw new Error(
+        `R2 download failed: HTTP ${response.status} ${response.statusText}`
+      );
+    }
+
+    const contentType =
+      response.headers.get("content-type") || "";
+
+    if (
+      !contentType.includes("video/") &&
+      !contentType.includes("application/octet-stream")
+    ) {
+      throw new Error(
+        `The supplied URL did not return a recognised video file. Content-Type: ${contentType}`
+      );
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+
+    if (buffer.length === 0) {
+      throw new Error("The downloaded video file is empty.");
+    }
+
+    await writeFile(destination, buffer);
+
+    console.log(
+      `R2 video downloaded successfully (${buffer.length} bytes).`
+    );
+
+    return;
+  }
+
+  console.log("Downloading source video from Supabase Storage...");
+
+  const { data, error } = await supabase.storage
+    .from(BUCKET)
+    .download(source);
+
+  if (error || !data) {
+    throw new Error(
+      error?.message || "Could not download source video from Supabase."
+    );
+  }
+
+  const buffer = Buffer.from(await data.arrayBuffer());
+
+  if (buffer.length === 0) {
+    throw new Error("The downloaded video file is empty.");
+  }
+
+  await writeFile(destination, buffer);
 }
 
 async function uploadDirectory(
@@ -177,7 +255,7 @@ async function processProfile(
     "-f", "hls",
     "-hls_time", "6",
     "-hls_playlist_type", "vod",
-    "-hls_segment_filename", segmentPattern,
+    "-hls-segment_filename", segmentPattern,
     playlistPath,
   ]);
 
@@ -248,35 +326,23 @@ async function processJob(job: ProcessingJob) {
       !media.verified_at
     ) {
       throw new Error(
-        "Media has not been approved and verified for processing"
+        "Media has not been approved and verified for processing."
       );
     }
 
     const inputPath =
-      job.input_storage_path || media.storage_path;
+      job.input_storage_path || media.storage_path || TEST_VIDEO_URL;
 
-    const { data: inputFile, error: downloadError } =
-      await supabase.storage
-        .from(BUCKET)
-        .download(inputPath);
-
-    if (downloadError || !inputFile) {
-      throw new Error(
-        downloadError?.message ||
-          "Could not download source video"
-      );
-    }
+    const safeFilename = inputPath.startsWith("https://")
+      ? basename(new URL(inputPath).pathname)
+      : basename(inputPath);
 
     const localInput = join(
       workDirectory,
-      basename(inputPath) || "source-video.mp4"
+      safeFilename || "source-video.mp4"
     );
 
-    const inputBuffer = Buffer.from(
-      await inputFile.arrayBuffer()
-    );
-
-    await writeFile(localInput, inputBuffer);
+    await downloadSourceVideo(inputPath, localInput);
 
     const { data: profiles, error: profileError } =
       await supabase
@@ -294,7 +360,7 @@ async function processJob(job: ProcessingJob) {
     ) {
       throw new Error(
         profileError?.message ||
-          "No active processing profiles found"
+          "No active processing profiles found."
       );
     }
 
@@ -317,6 +383,9 @@ async function processJob(job: ProcessingJob) {
           p_output_storage_path: completedPath,
           p_processing_metadata: {
             format: "HLS",
+            source: inputPath.startsWith("https://")
+              ? "Cloudflare R2"
+              : "Supabase Storage",
             profiles_processed: profiles.map(
               (profile) => profile.profile_name
             ),
@@ -328,7 +397,7 @@ async function processJob(job: ProcessingJob) {
     if (completeError || completed !== true) {
       throw new Error(
         completeError?.message ||
-          "Database did not confirm job completion"
+          "Database did not confirm job completion."
       );
     }
 
@@ -388,6 +457,7 @@ async function startWorker() {
   console.log("==================================");
   console.log("ITIA MEDIA PROCESSING WORKER");
   console.log("==================================");
+  console.log("Cloudflare R2 direct download enabled.");
   console.log("Waiting for video-processing jobs...");
 
   while (true) {
